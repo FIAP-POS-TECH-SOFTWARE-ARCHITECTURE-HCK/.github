@@ -1,0 +1,161 @@
+# CI reutilizável dos serviços Node (NestJS) do FIAP X.
+# Uso no repo do serviço:
+#   jobs:
+#     ci:
+#       uses: FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/.github/.github/workflows/ci-servico-node.yml@main
+#       with:
+#         servico: auth-service
+# Os nomes dos jobs são fixos: viram os status checks "ci / lint", "ci / testes" etc.
+name: CI serviço Node
+
+on:
+  workflow_call:
+    inputs:
+      servico:
+        description: Nome curto do serviço (artefato de cobertura e tag da imagem)
+        type: string
+        required: true
+      usa-prisma:
+        description: Gera o Prisma Client antes de build e testes
+        type: boolean
+        default: false
+      tem-integracao:
+        description: Roda npm run test:integracao (Testcontainers com o Docker do runner)
+        type: boolean
+        default: true
+      confere-contrato:
+        description: Compara contratos/ com a fonte no hck-fiapx-video-service@develop (false no próprio video-service)
+        type: boolean
+        default: true
+      instala-ffmpeg:
+        description: Instala ffmpeg no runner (processor)
+        type: boolean
+        default: false
+
+env:
+  NODE_VERSION: "22"
+  DATABASE_URL: "postgresql://placeholder:placeholder@localhost:5432/placeholder"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - if: ${{ inputs.usa-prisma }}
+        run: npx prisma generate
+      - name: Lint
+        run: npm run lint:check
+      - name: Build
+        run: npm run build
+
+  testes:
+    name: testes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - if: ${{ inputs.instala-ffmpeg }}
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - if: ${{ inputs.usa-prisma }}
+        run: npx prisma generate
+      - name: Testes unitários e BDD com cobertura
+        run: npm run test:cov
+      - name: Publicar cobertura
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobertura-${{ inputs.servico }}
+          path: coverage/
+          retention-days: 14
+          if-no-files-found: error
+
+  integracao:
+    name: integracao
+    if: ${{ inputs.tem-integracao }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - if: ${{ inputs.instala-ffmpeg }}
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - if: ${{ inputs.usa-prisma }}
+        run: npx prisma generate
+      - name: Testes de integração (Testcontainers + MiniStack)
+        run: npm run test:integracao
+
+  qualidade:
+    name: qualidade
+    needs: testes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      sonarqube:
+        image: sonarqube:community
+        ports:
+          - 9000:9000
+        env:
+          SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      # Dependências instaladas para a análise TypeScript resolver os tipos.
+      - run: npm ci
+      - if: ${{ inputs.usa-prisma }}
+        run: npx prisma generate
+      - uses: actions/download-artifact@v4
+        with:
+          name: cobertura-${{ inputs.servico }}
+          path: coverage
+      - name: Análise e quality gate (Cobertura 80)
+        run: bash scripts/sonar-quality-gate.sh
+        env:
+          SONAR_HOST_URL: http://localhost:9000
+
+  contrato:
+    name: contrato
+    if: ${{ inputs.confere-contrato }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fonte do contrato (video-service, develop)
+        uses: actions/checkout@v4
+        with:
+          repository: FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/hck-fiapx-video-service
+          ref: develop
+          path: .fonte-contrato
+      - name: Comparar contratos/ com a fonte
+        run: |
+          if diff -r .fonte-contrato/contratos contratos; then
+            echo "contratos/ idêntico ao do video-service@develop"
+          else
+            echo "::error::contratos/ diverge do hck-fiapx-video-service@develop. Copie a pasta da fonte sem alterar."
+            exit 1
+          fi
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build da imagem (sem push)
+        run: docker build -t "hck-fiapx-${{ inputs.servico }}:ci-${{ github.sha }}" .
