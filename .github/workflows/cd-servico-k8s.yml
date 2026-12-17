@@ -1,0 +1,170 @@
+# CD reutilizável dos serviços do FIAP X: imagem no ECR e deploy no EKS (hck-fiapx-eks).
+# Uso no repo do serviço (.github/workflows/cd.yml):
+#   jobs:
+#     cd:
+#       uses: FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/.github/.github/workflows/cd-servico-k8s.yml@main
+#       with:
+#         servico: auth-service
+#         ambiente: homolog
+#         executa-migrations: true
+#         ssm-segredos: |
+#           DATABASE_URL=/fiapx/{ambiente}/auth/database-url
+#       secrets: inherit
+# O repo do serviço traz k8s/overlays/<ambiente> (Kustomize) com a imagem "hck-fiapx-<servico>",
+# o Deployment e o Service "hck-fiapx-<servico>" e o Secret "hck-fiapx-<servico>-secrets" no envFrom.
+# Só roda com a AWS habilitada na org (variável AWS_HABILITADO); antes disso o job é pulado.
+name: CD serviço K8s
+
+on:
+  workflow_call:
+    inputs:
+      servico:
+        description: Nome curto do serviço (repositório ECR e recursos K8s hck-fiapx-<servico>)
+        type: string
+        required: true
+      ambiente:
+        description: homolog ou prod (namespace e overlay)
+        type: string
+        required: true
+      ssm-segredos:
+        description: "Uma linha por variável: NOME=/caminho/no/ssm ({ambiente} é trocado pelo ambiente). Vira o Secret hck-fiapx-<servico>-secrets"
+        type: string
+        default: ""
+      executa-migrations:
+        description: Roda npx prisma migrate deploy num Job com a mesma imagem antes do deploy
+        type: boolean
+        default: false
+      smoke-path:
+        description: Caminho chamado no Service depois do rollout
+        type: string
+        default: /health
+
+env:
+  AWS_REGION: us-east-1
+  CLUSTER: hck-fiapx-eks
+
+jobs:
+  deploy:
+    name: deploy-${{ inputs.ambiente }}
+    if: vars.AWS_HABILITADO == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: cd-${{ inputs.servico }}-${{ inputs.ambiente }}
+      cancel-in-progress: false
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      SERVICO: ${{ inputs.servico }}
+      AMBIENTE: ${{ inputs.ambiente }}
+      APP: hck-fiapx-${{ inputs.servico }}
+    steps:
+      - name: Conferir ambiente
+        run: |
+          case "$AMBIENTE" in
+            homolog|prod) ;;
+            *) echo "::error::ambiente deve ser homolog ou prod (recebido: '$AMBIENTE')"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+
+      - name: Login no ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build e push da imagem
+        id: imagem
+        run: |
+          IMAGEM="${{ steps.ecr.outputs.registry }}/$APP:$AMBIENTE-${{ github.sha }}"
+          docker build -t "$IMAGEM" .
+          docker push "$IMAGEM"
+          echo "imagem=$IMAGEM" >> "$GITHUB_OUTPUT"
+
+      - name: Kubeconfig
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER"
+
+      - name: Secret a partir do SSM
+        env:
+          SSM_SEGREDOS: ${{ inputs.ssm-segredos }}
+        run: |
+          ARGS=()
+          while IFS= read -r LINHA || [ -n "$LINHA" ]; do
+            LINHA="$(echo "$LINHA" | xargs)"
+            [ -z "$LINHA" ] && continue
+            NOME="${LINHA%%=*}"
+            CAMINHO="${LINHA#*=}"
+            CAMINHO="${CAMINHO//\{ambiente\}/$AMBIENTE}"
+            if [ "$NOME" = "$LINHA" ] || [ -z "$NOME" ] || [ -z "$CAMINHO" ]; then
+              echo "::error::linha inválida em ssm-segredos: '$LINHA' (use NOME=/caminho)"; exit 1
+            fi
+            if ! VALOR="$(aws ssm get-parameter --name "$CAMINHO" --with-decryption --query Parameter.Value --output text)"; then
+              echo "::error::parâmetro $CAMINHO ausente no SSM (infra não aplicada no ambiente?)"; exit 1
+            fi
+            ARGS+=(--from-literal="$NOME=$VALOR")
+            echo "$NOME ← $CAMINHO"
+          done <<< "$SSM_SEGREDOS"
+          kubectl create secret generic "$APP-secrets" -n "$AMBIENTE" "${ARGS[@]}" --dry-run=client -o yaml \
+            | kubectl apply -n "$AMBIENTE" -f -
+
+      - name: Migrations
+        if: inputs.executa-migrations
+        env:
+          IMAGEM: ${{ steps.imagem.outputs.imagem }}
+        run: |
+          JOB="$APP-migrations"
+          kubectl delete job "$JOB" -n "$AMBIENTE" --ignore-not-found --wait=true
+          cat <<EOF | kubectl apply -n "$AMBIENTE" -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: $JOB
+            labels: { app: $APP }
+          spec:
+            backoffLimit: 1
+            ttlSecondsAfterFinished: 3600
+            template:
+              metadata:
+                labels: { app: $APP-migrations }
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: migrations
+                    image: $IMAGEM
+                    command: ["npx", "prisma", "migrate", "deploy"]
+                    envFrom:
+                      - secretRef: { name: $APP-secrets }
+          EOF
+          # Espera Complete ou Failed, o que vier primeiro, por até 5 min.
+          condicao() { kubectl get job "$JOB" -n "$AMBIENTE" -o jsonpath="{.status.conditions[?(@.type==\"$1\")].status}"; }
+          RESULTADO=timeout
+          for _ in $(seq 1 60); do
+            if [ "$(condicao Complete)" = "True" ]; then RESULTADO=ok; break; fi
+            if [ "$(condicao Failed)" = "True" ]; then RESULTADO=falhou; break; fi
+            sleep 5
+          done
+          kubectl logs "job/$JOB" -n "$AMBIENTE" --tail=50 || true
+          if [ "$RESULTADO" != ok ]; then echo "::error::migrations: $RESULTADO"; exit 1; fi
+
+      - name: Aplicar manifestos
+        env:
+          IMAGEM: ${{ steps.imagem.outputs.imagem }}
+        run: |
+          (cd "k8s/overlays/$AMBIENTE" && kustomize edit set image "$APP=$IMAGEM")
+          kubectl apply -k "k8s/overlays/$AMBIENTE"
+
+      - name: Rollout
+        run: |
+          if ! kubectl rollout status "deployment/$APP" -n "$AMBIENTE" --timeout=300s; then
+            kubectl get pods -n "$AMBIENTE" -l "app=$APP" -o wide || true
+            kubectl logs "deployment/$APP" -n "$AMBIENTE" --tail=50 || true
+            exit 1
+          fi
+
+      - name: Smoke
+        env:
+          SMOKE_PATH: ${{ inputs.smoke-path }}
+        run: |
+          kubectl run "smoke-$SERVICO-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -n "$AMBIENTE" --rm -i --restart=Never \
+            --image=curlimages/curl:8.11.1 --command -- \
+            curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "http://$APP$SMOKE_PATH"
