@@ -12,6 +12,7 @@
 #       secrets: inherit
 # O repo do serviço traz k8s/overlays/<ambiente> (Kustomize) com a imagem "hck-fiapx-<servico>",
 # o Deployment e o Service "hck-fiapx-<servico>" e o Secret "hck-fiapx-<servico>-secrets" no envFrom.
+# Com 0 réplicas (escala a zero pelo KEDA) o smoke é pulado.
 # Só roda com a AWS habilitada na org (variável AWS_HABILITADO); antes disso o job é pulado.
 name: CD serviço K8s
 
@@ -165,6 +166,12 @@ jobs:
         env:
           SMOKE_PATH: ${{ inputs.smoke-path }}
         run: |
+          # Serviço escalado a zero (KEDA pela fila, sem mensagens): não há pod para responder.
+          REPLICAS="$(kubectl get deployment "$APP" -n "$AMBIENTE" -o jsonpath='{.spec.replicas}')"
+          if [ "${REPLICAS:-0}" = "0" ]; then
+            echo "::notice::$APP com 0 réplicas; smoke pulado"
+            exit 0
+          fi
           kubectl run "smoke-$SERVICO-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" -n "$AMBIENTE" --rm -i --restart=Never \
             --image=curlimages/curl:8.11.1 --command -- \
             curl -fsS --retry 5 --retry-delay 3 --retry-all-errors "http://$APP$SMOKE_PATH"
