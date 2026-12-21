@@ -5,7 +5,7 @@
 #       uses: FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/.github/.github/workflows/ci-servico-node.yml@main
 #       with:
 #         servico: auth-service
-# Os nomes dos jobs são fixos: viram os status checks "ci / lint", "ci / testes" etc.
+# Os nomes dos jobs são fixos: viram os status checks "ci / lint", "ci / testes", "ci / seguranca" etc.
 name: CI serviço Node
 
 on:
@@ -159,3 +159,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build da imagem (sem push)
         run: docker build -t "hck-fiapx-${{ inputs.servico }}:ci-${{ github.sha }}" .
+
+  # Falha com vulnerabilidade alta ou crítica nas dependências de produção ou na imagem
+  # (só as que já têm correção publicada).
+  seguranca:
+    name: seguranca
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGEM: hck-fiapx-${{ inputs.servico }}:seguranca-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: npm audit (dependências de produção)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Build da imagem
+        if: ${{ !cancelled() }}
+        run: docker build -t "$IMAGEM" .
+      - name: Trivy na imagem (HIGH e CRITICAL com correção)
+        if: ${{ !cancelled() }}
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.68.1 \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$IMAGEM"
