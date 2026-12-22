@@ -53,6 +53,18 @@ jobs:
         run: npm run lint:check
       - name: Build
         run: npm run build
+      # Serviços com Swagger versionam o documento gerado do código: ele precisa estar atualizado.
+      - name: OpenAPI atualizado (docs/openapi.json)
+        run: |
+          if ! node -e "process.exit(require('./package.json').scripts?.['openapi:exportar'] ? 0 : 1)"; then
+            echo "sem script openapi:exportar; nada a conferir"
+            exit 0
+          fi
+          npm run openapi:exportar
+          if ! git diff --exit-code -- docs/openapi.json || [ -n "$(git status --porcelain -- docs/openapi.json)" ]; then
+            echo "::error::docs/openapi.json desatualizado. Rode npm run openapi:exportar e versione o arquivo."
+            exit 1
+          fi
 
   testes:
     name: testes
