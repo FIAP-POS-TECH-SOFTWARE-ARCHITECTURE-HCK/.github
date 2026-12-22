@@ -132,7 +132,8 @@ jobs:
                 containers:
                   - name: migrations
                     image: $IMAGEM
-                    command: ["npx", "prisma", "migrate", "deploy"]
+                    # Chama o CLI do Prisma pelo node: a imagem final não tem npm nem npx.
+                    command: ["node", "node_modules/prisma/build/index.js", "migrate", "deploy"]
                     envFrom:
                       - secretRef: { name: $APP-secrets }
           EOF
