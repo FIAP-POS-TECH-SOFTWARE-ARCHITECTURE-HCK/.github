@@ -31,6 +31,10 @@ Organização usada para a entrega do **Hackathon** da pós-graduação em Softw
 | [`hck-fiapx-infra-k8s`](https://github.com/FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/hck-fiapx-infra-k8s) | VPC, EKS, ECR, S3, SNS/SQS, API Gateway e add-ons do cluster — Terraform |
 | [`hck-fiapx-infra-db`](https://github.com/FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/hck-fiapx-infra-db) | RDS PostgreSQL, Redis e DynamoDB — Terraform |
 
+## Como rodar
+
+O [guia de execução](https://github.com/FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/hck-fiapx-infra-db/blob/main/docs/guia-de-execucao.md) mostra o passo a passo do zero: clonar os repositórios lado a lado, subir o sistema inteiro na própria máquina (Docker, sem AWS) e subir numa conta do AWS Academy.
+
 ## Arquitetura
 
 A [visão geral da arquitetura](https://github.com/FIAP-POS-TECH-SOFTWARE-ARCHITECTURE-HCK/hck-fiapx-video-service/blob/main/docs/arquitetura/visao-geral.md) descreve os serviços, a mensageria, a borda e o escalonamento; o índice completo (ADRs e diagramas) está em `docs/arquitetura/` do `hck-fiapx-video-service`.
